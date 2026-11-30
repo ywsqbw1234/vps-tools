@@ -5,7 +5,8 @@ import random, re, shutil, socket, ssl, subprocess, tempfile, time, urllib.reque
 
 ROOT=pathlib.Path('/root/private-subscriptions')
 EXPORT='/usr/local/sbin/export-private-subscriptions'
-FIXED_URL='https://raw.githubusercontent.com/ywsqbw1234/vps-tools/main/cf_fixed_ip.txt'
+FIXED_REF_URL='https://api.github.com/repos/ywsqbw1234/vps-tools/git/ref/heads/main'
+FIXED_URL='https://raw.githubusercontent.com/ywsqbw1234/vps-tools/{commit}/cf_fixed_ip.txt'
 RULES_URL='https://raw.githubusercontent.com/ywsqbw1234/vps-tools/main/cf_custom_rules.txt'
 RANGES_URL='https://www.cloudflare.com/ips-v4/'
 JP_NODE='JP-CF-WS'
@@ -154,6 +155,18 @@ def fetch(url):
     if len(data)>131072:raise ValueError('Source file too large')
     return data.decode('utf-8-sig')
 
+def fetch_fixed():
+    # Resolve main first so the raw download cannot return a different commit.
+    ref = json.loads(fetch(f'{FIXED_REF_URL}?t={time.time_ns()}'))
+    try:
+        commit = ref['object']['sha']
+    except (KeyError, TypeError):
+        raise ValueError('GitHub returned no main commit') from None
+    if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}', commit):
+        raise ValueError('GitHub returned an invalid main commit')
+    return fetch(FIXED_URL.format(commit=commit)), commit
+
+
 def probe(host,port,domain,path):
     """Validate TLS and WS upgrade, without sending VMess credentials."""
     try:
@@ -278,10 +291,15 @@ def run(args):
         elif args.fixed_file:
             fixed_text=pathlib.Path(args.fixed_file).read_text();source='local override'
         else:
-            try:fixed_text=fetch(FIXED_URL+'?t='+str(int(time.time())));source='GitHub'
-            except (OSError,ValueError):
-                if not cache.exists():raise ValueError('GitHub fetch failed and no validated cache exists')
-                fixed_text=cache.read_text();source='last validated local cache (GitHub unavailable)'
+            try:
+                fixed_text, commit = fetch_fixed()
+                source = f'GitHub commit {commit[:12]}'
+            except (OSError, ValueError) as error:
+                if not cache.exists():
+                    raise ValueError(f'GitHub fixed list fetch failed ({error}); no validated cache exists') from None
+                print(f'[cfsub] WARNING: GitHub fixed list fetch failed ({error}); using cached addresses', flush=True)
+                fixed_text = cache.read_text()
+                source = 'last validated local cache'
         fixed, japan_endpoint = ([], None) if args.rules_only else parse_fixed_config(fixed_text)
         current=json.loads((ROOT/'cf-proxies.json').read_text());live=json.loads(pathlib.Path('/etc/sing-box-cf/config.json').read_text())
         if args.rules_only:fixed=[('',n['server'],n['port']) for n in current if n['name'].startswith('DE-FIX')]

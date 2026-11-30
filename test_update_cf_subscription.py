@@ -1,4 +1,4 @@
-import importlib.util,pathlib,unittest,copy
+import importlib.util,json,pathlib,unittest,copy
 from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('updater',str(pathlib.Path(__file__).with_name('update_cf_subscription.py')))
 u=importlib.util.module_from_spec(spec);spec.loader.exec_module(u)
@@ -35,6 +35,13 @@ class UpdateTests(unittest.TestCase):
   self.assertIsNone(u.parse_fixed_config('japan2 162.159.44.19')[1])
   with self.assertRaises(ValueError):
    u.parse_fixed_config('yx 104.16.1.1\nJP-CF-WS 172.64.52.180\nJP-CF-WS 172.64.52.181')
+ def test_fixed_list_download_uses_resolved_commit(self):
+  commit = '1234567890abcdef1234567890abcdef12345678'
+  fixed = 'JP-CF-WS 172.64.52.38\n'
+  with patch.object(u, 'fetch', side_effect=[json.dumps({'object': {'sha': commit}}), fixed]) as fetch:
+   self.assertEqual(u.fetch_fixed(), (fixed, commit))
+   self.assertTrue(fetch.call_args_list[0].args[0].startswith(u.FIXED_REF_URL + '?t='))
+   self.assertEqual(fetch.call_args_list[1].args[0], u.FIXED_URL.format(commit=commit))
  def test_japan_override_only_changes_connection_address(self):
   vmess = {'name':'JP-CF-WS', 'type':'vmess', 'server':'172.64.52.180', 'port':443,
            'uuid':'placeholder', 'servername':'jp.example.com',

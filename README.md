@@ -133,6 +133,8 @@ MATCH,漏网之鱼
 
 出现 `Rules download failed` 或 `retaining current rules` 表示没有应用 GitHub 新规则，即使之后显示订阅更新成功，也应修正问题再重试。
 
+读取固定 IP 时，更新器先查询 GitHub 上 `main` 的提交号，再按该提交下载文件。用 `source: GitHub commit …` 核对本次读取的版本，用 `JP-CF-WS: …` 核对日本反代地址。出现 `using cached addresses` 表示本次使用了服务器缓存。
+
 更新有互斥锁和私有备份。Clash YAML 与通用链接订阅分别替换，不是跨文件事务。
 **完整分流规则只包含在 Clash YAML 中；通用链接/base64 订阅仅提供节点，不能携带策略组与规则。**
 
