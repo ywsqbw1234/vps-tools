@@ -28,6 +28,21 @@ class UpdateTests(unittest.TestCase):
   for text in ['', '# only comment', 'bad 999.1.1.1','local 127.0.0.1','private 10.0.0.1','x example.com:99999','x https://example.com','x host;command']:
    with self.subTest(text=text):
     with self.assertRaises(ValueError):u.parse_fixed(text)
+ def test_japan_override_is_separate_from_german_entries(self):
+  fixed, japan = u.parse_fixed_config('japan2 162.159.44.19:8443\nJP-CF-WS 162.159.44.19:8443\n')
+  self.assertEqual(fixed, [('japan2', '162.159.44.19', 8443)])
+  self.assertEqual(japan, ('162.159.44.19', 8443))
+  self.assertIsNone(u.parse_fixed_config('japan2 162.159.44.19')[1])
+  with self.assertRaises(ValueError):
+   u.parse_fixed_config('yx 104.16.1.1\nJP-CF-WS 172.64.52.180\nJP-CF-WS 172.64.52.181')
+ def test_japan_override_only_changes_connection_address(self):
+  vmess = {'name':'JP-CF-WS', 'type':'vmess', 'server':'172.64.52.180', 'port':443,
+           'uuid':'placeholder', 'servername':'jp.example.com',
+           'ws-opts':{'path':'/example', 'headers':{'Host':'jp.example.com'}}}
+  hy2 = {'name':'JP-HY2-直连', 'type':'hysteria2', 'server':'192.0.2.1', 'port':38049}
+  updated = u.update_japan_endpoint([vmess, hy2], ('162.159.44.19', 8443))
+  self.assertEqual(updated, [dict(vmess, server='162.159.44.19', port=8443), hy2])
+  self.assertEqual(vmess['server'], '172.64.52.180')
  def test_group_rules_and_defaults_preserved(self):
   source={'rules':['GEOIP,CN,local','MATCH,select'],'proxy-groups':[{'name':'select','type':'select','proxies':['DE-FIX01-old','DE-CF01','CF-WARP-yx','DIRECT']},{'name':'local','type':'select','proxies':['DIRECT','select']}]}
   before=copy.deepcopy(source);out=u.replace_group_nodes(source,['DE-FIX01-new','DE-CF01','DE-CF02'])

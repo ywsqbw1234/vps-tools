@@ -8,6 +8,7 @@ EXPORT='/usr/local/sbin/export-private-subscriptions'
 FIXED_URL='https://raw.githubusercontent.com/ywsqbw1234/vps-tools/main/cf_fixed_ip.txt'
 RULES_URL='https://raw.githubusercontent.com/ywsqbw1234/vps-tools/main/cf_custom_rules.txt'
 RANGES_URL='https://www.cloudflare.com/ips-v4/'
+JP_NODE='JP-CF-WS'
 
 def rule_parts(line):
     parts=[];start=0;depth=0
@@ -118,6 +119,33 @@ def replace_group_nodes(template,names):
             else:updated.append(name)
         group['proxies']=updated
     return result
+
+
+def parse_fixed_config(text):
+    """Parse the Japan override separately from German fixed nodes."""
+    fixed_lines = []
+    japan_lines = []
+    for line in text.splitlines():
+        fields = line.split()
+        if fields and fields[0] == JP_NODE:
+            if len(fields) != 2:
+                raise ValueError(f'Use {JP_NODE} <address[:port]> on one line')
+            japan_lines.append(line)
+        else:
+            fixed_lines.append(line)
+    if len(japan_lines) > 1:
+        raise ValueError(f'Only one {JP_NODE} line is allowed')
+    japan_endpoint = parse_fixed(japan_lines[0])[0][1:] if japan_lines else None
+    return parse_fixed('\n'.join(fixed_lines)), japan_endpoint
+
+
+def update_japan_endpoint(extra_nodes, endpoint):
+    nodes = copy.deepcopy(extra_nodes)
+    matches = [node for node in nodes if node['name'] == JP_NODE and node.get('type') == 'vmess']
+    if len(matches) != 1:
+        raise ValueError(f'Expected one existing {JP_NODE} VMess node')
+    matches[0]['server'], matches[0]['port'] = endpoint
+    return nodes
 
 def fetch(url):
     request=urllib.request.Request(url,headers={'Cache-Control':'no-cache','User-Agent':'private-cf-updater/1'})
@@ -254,11 +282,16 @@ def run(args):
             except (OSError,ValueError):
                 if not cache.exists():raise ValueError('GitHub fetch failed and no validated cache exists')
                 fixed_text=cache.read_text();source='last validated local cache (GitHub unavailable)'
-        fixed=[] if args.rules_only else parse_fixed(fixed_text)
+        fixed, japan_endpoint = ([], None) if args.rules_only else parse_fixed_config(fixed_text)
         current=json.loads((ROOT/'cf-proxies.json').read_text());live=json.loads(pathlib.Path('/etc/sing-box-cf/config.json').read_text())
         if args.rules_only:fixed=[('',n['server'],n['port']) for n in current if n['name'].startswith('DE-FIX')]
         original_template=json.loads((ROOT/'routing-template.json').read_text())
         original_extra=(ROOT/'extra-proxies.json').read_bytes() if (ROOT/'extra-proxies.json').exists() else None
+        extra_nodes = json.loads(original_extra) if original_extra is not None else []
+        updated_extra = update_japan_endpoint(extra_nodes, japan_endpoint) if japan_endpoint else extra_nodes
+        japan_changed = updated_extra != extra_nodes
+        if japan_endpoint:
+            print(f'[cfsub] {JP_NODE}: {japan_endpoint[0]}:{japan_endpoint[1]}', flush=True)
         native=next(i for i in live['inbounds'] if i['tag']=='vmess-ws-native')
         path=native['transport']['path'];domain=next(n for n in current if n['name'].startswith(('DE-FIX','DE-CF')))['servername']
         print('[cfsub] Fixed entries:',len(fixed),'source:',source,flush=True)
@@ -291,16 +324,24 @@ def run(args):
             names=[n['name'] for n in nodes if n['name'].startswith(('DE-FIX','DE-CF'))]
             template=copy.deepcopy(original_template) if args.rules_only else replace_group_nodes(original_template,names)
             targets={n['name'] for n in nodes}|{g['name'] for g in template['proxy-groups']}|{'DIRECT','REJECT','DE-HY2-直连','DE-HY2-15M','DE-HY2-30M'}
-            if original_extra:targets.update(n['name'] for n in json.loads(original_extra))
+            targets.update(n['name'] for n in updated_extra)
             template['rules']=load_rules(original_template['rules'],targets)
             print('[cfsub] Complete routing rules:',len(template['rules']),flush=True)
             (stage/'cf-proxies.json').write_text(json.dumps(nodes,ensure_ascii=False));(stage/'routing-template.json').write_text(json.dumps(template,ensure_ascii=False))
-            if (ROOT/'extra-proxies.json').exists():shutil.copy2(ROOT/'extra-proxies.json',stage/'extra-proxies.json')
+            if original_extra is not None:
+                extra_file = stage / 'extra-proxies.json'
+                extra_file.write_bytes(original_extra)
+                if japan_changed:
+                    extra_file.write_text(json.dumps(updated_extra, ensure_ascii=False), encoding='utf-8')
             env=dict(os.environ,CFSUB_DATA_DIR=str(stage),CFSUB_NO_PUBLISH='1')
             subprocess.run([EXPORT],env=env,check=True,stdout=subprocess.DEVNULL)
             output=json.loads((stage/'Germany-Direct.yaml').read_text())
             valid={p['name'] for p in output['proxies']}|{g['name'] for g in output['proxy-groups']}|{'DIRECT','REJECT'}
             if len({p['name'] for p in output['proxies']})!=len(output['proxies']):raise ValueError('Duplicate node names')
+            if japan_endpoint:
+                expected_japan = next(n for n in updated_extra if n['name'] == JP_NODE)
+                if expected_japan not in output['proxies']:
+                    raise ValueError(f'Generated subscription does not match {JP_NODE} configuration')
             for group in output['proxy-groups']:
                 if any(name not in valid for name in group['proxies']):raise ValueError('Invalid group reference')
             assert output['rules']==template['rules']
@@ -312,12 +353,15 @@ def run(args):
                 if json.loads((ROOT/'routing-template.json').read_text())!=original_template or json.loads((ROOT/'cf-proxies.json').read_text())!=current or ((ROOT/'extra-proxies.json').read_bytes() if (ROOT/'extra-proxies.json').exists() else None)!=original_extra:
                     raise ValueError('Private configuration changed during update; retry')
                 backup=ROOT/'update-backups'/time.strftime('%Y%m%d-%H%M%S');backup.mkdir(parents=True,mode=0o700)
-                files=['cf-proxies.json','routing-template.json','Germany-Direct.yaml','Germany-Direct-links.txt','Germany-Direct-sub.txt']
+                inputs = ['cf-proxies.json','routing-template.json']
+                if japan_changed:
+                    inputs.append('extra-proxies.json')
+                files=inputs+['Germany-Direct.yaml','Germany-Direct-links.txt','Germany-Direct-sub.txt']
                 for name in files:shutil.copy2(ROOT/name,backup/name)
                 served=pathlib.Path('/srv/private-subscriptions')
                 for name in ['clash.yaml','sub.txt']:shutil.copy2(served/name,backup/('served-'+name))
                 try:
-                    for name in ['cf-proxies.json','routing-template.json']:
+                    for name in inputs:
                         temporary=ROOT/(name+'.new');shutil.copy2(stage/name,temporary);temporary.replace(ROOT/name)
                     subprocess.run([EXPORT],env=dict(os.environ,CFSUB_LOCK_HELD='1'),check=True)
                 except Exception:
