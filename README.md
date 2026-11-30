@@ -63,10 +63,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ywsqbw1234/vps-tools/main/cf
 
 ## 自动优选 IP
 
-默认从 Cloudflare 官方 IPv4 网段测试 80 个候选 IP，使用 8 个测速线程，选取 12 个通过 TLS/WebSocket 校验的地址，不执行大文件下载测速。
+从 776771.xyz 的 jp、tw、hk、sg 四份文本合并候选，解析 IP:端口#备注。来源不可用时读取服务器上次缓存。地区池和 Cloudflare 官方 IPv4 候选池分别按 TLS/WebSocket 握手耗时选 5 个不同 IP，再从德国 VPS 对 10 个候选逐个下载 512 KiB，按实测下载速率发布前 5 个。测速不足时保留原订阅。
 
 ```bash
-update-cf-subscription --candidates 80 --keep-top 12
+update-cf-subscription --candidates 80 --keep-top 5
 ```
 
 `--keep-top` 范围 1–24；`--candidates` 不小于保留数量，最大 160。可加 `--fixed-file /root/my-fixed-ip.txt` 使用本地固定列表。

@@ -148,6 +148,77 @@ def probe(host,port,domain,path):
                 return ' 101 ' in lines[0] and headers.get('sec-websocket-accept')==expected
     except (OSError,ValueError):return False
 
+def regional_candidates():
+    cache = ROOT / 'region-cache'
+    cache.mkdir(exist_ok=True, mode=0o700)
+    endpoints = set()
+    for region in ('jp', 'tw', 'hk', 'sg'):
+        cached = cache / (region + '.txt')
+        try:
+            data = fetch('https://776771.xyz/' + region + '.txt')
+            parsed = parse_region(data)
+            temporary = cached.with_suffix('.tmp')
+            temporary.write_text(data)
+            temporary.replace(cached)
+        except (OSError, ValueError):
+            if not cached.exists():
+                raise ValueError('Regional list unavailable: ' + region)
+            parsed = parse_region(cached.read_text(encoding='utf-8-sig'))
+            print('[cfsub] Using cached', region, time.strftime('%Y-%m-%d', time.localtime(cached.stat().st_mtime)), flush=True)
+        endpoints.update(parsed)
+    return sorted(endpoints)
+
+
+def parse_region(text):
+    endpoints = set()
+    for line in text.splitlines():
+        address = line.partition('#')[0].strip()
+        if not address:
+            continue
+        host, _, port = address.partition(':')
+        try:
+            ip = ipaddress.IPv4Address(host)
+            port = int(port or '443')
+        except ValueError:
+            continue
+        if ip.is_global and not ip.is_multicast and 1 <= port <= 65535:
+            endpoints.add((str(ip), port))
+    if not endpoints:
+        raise ValueError('Regional list contains no public IPv4 endpoints')
+    return endpoints
+
+
+def shortlist(endpoints, count, domain, path):
+    from concurrent.futures import ThreadPoolExecutor
+    def measure(endpoint):
+        start = time.monotonic()
+        if probe(*endpoint, domain, path):
+            return time.monotonic() - start, endpoint
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        ranked = sorted(result for result in pool.map(measure, endpoints) if result)
+    chosen = {}
+    for _, endpoint in ranked:
+        chosen.setdefault(endpoint[0], endpoint)
+        if len(chosen) == count:
+            return list(chosen.values())
+    raise ValueError('Only %d working IPs in pool; need %d' % (len(chosen), count))
+
+
+def download_speed(endpoint):
+    host, port = endpoint
+    size = 512 * 1024
+    result = subprocess.run(['curl', '--silent', '--noproxy', '*', '--connect-timeout', '4',
+        '--max-time', '12', '--connect-to', 'speed.cloudflare.com:443:%s:%d' % (host, port),
+        '-o', '/dev/null', '-w', '%{http_code} %{size_download} %{speed_download}',
+        'https://speed.cloudflare.com/__down?bytes=%d&t=%d' % (size, time.time_ns())],
+        capture_output=True, text=True)
+    fields = result.stdout.split()
+    if result.returncode == 0 and len(fields) == 3 and fields[:2] == ['200', str(size)]:
+        return float(fields[2])
+    return 0
+
+
+
 def build_nodes(current,live,fixed,auto):
     native=next(n for n in current if n['name'].startswith(('DE-FIX','DE-CF')))
     inbound=next(i for i in live['inbounds'] if i['tag']=='vmess-ws-native')
@@ -155,8 +226,9 @@ def build_nodes(current,live,fixed,auto):
     nodes=[]
     for index,(label,host,port) in enumerate(fixed,1):
         node=copy.deepcopy(native);node.update(name='DE-FIX%02d'%index+('-'+label if label else ''),server=host,port=port);nodes.append(node)
-    for index,host in enumerate(auto,1):
-        node=copy.deepcopy(native);node.update(name='DE-CF%02d'%index,server=host,port=443);nodes.append(node)
+    for index,endpoint in enumerate(auto,1):
+        host,port = (endpoint,443) if isinstance(endpoint,str) else endpoint
+        node=copy.deepcopy(native);node.update(name='DE-CF%02d'%index,server=host,port=port);nodes.append(node)
     fixed_by_label={label:(host,port) for label,host,port in fixed}
     for n in current:
         if n['name'].startswith('CF-WARP-'):
@@ -193,7 +265,7 @@ def run(args):
         with tempfile.TemporaryDirectory(prefix='cf-update-',dir=ROOT) as temp:
             stage=pathlib.Path(temp)
             if args.fixed_only or args.rules_only:
-                auto=[n['server'] for n in current if n['name'].startswith('DE-CF')]
+                auto=[(n['server'],n['port']) for n in current if n['name'].startswith('DE-CF')]
             else:
                 nets=[ipaddress.ip_network(x.strip()) for x in fetch(RANGES_URL).splitlines() if x.strip()]
                 if not nets or any(n.version!=4 or not n.is_global for n in nets):raise ValueError('Invalid Cloudflare ranges')
@@ -204,18 +276,17 @@ def run(args):
                     attempts+=1;net=nets[attempts%len(nets)];ip=str(net.network_address+rng.randrange(1,net.num_addresses-1))
                     if ip not in candidates and ip not in fixed_ips:candidates.append(ip)
                 candidates=candidates[:args.candidates]
-                (stage/'ips.txt').write_text('\n'.join(candidates)+'\n')
-                print('[cfsub] TCP latency test:',len(candidates),'IPs, 8 workers, no bulk downloads',flush=True)
-                result=subprocess.run(['cfst','-f',str(stage/'ips.txt'),'-o',str(stage/'result.csv'),'-dd','-n','8','-t','3','-tlr','0.34','-p','0'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=240)
-                if result.returncode or not (stage/'result.csv').exists():raise ValueError('Latency test failed; old subscription retained')
-                with (stage/'result.csv').open(encoding='utf-8-sig') as stream:rows=list(csv.reader(stream))[1:]
-                ranked=[row[0] for row in rows if row and row[0] in candidates]
-                auto=[]
-                print('[cfsub] Checking TLS and private WebSocket entry...',flush=True)
-                for ip in ranked[:min(len(ranked),args.keep_top*3)]:
-                    if probe(ip,443,domain,path):auto.append(ip)
-                    if len(auto)>=args.keep_top:break
-                if len(auto)<args.keep_top:raise ValueError('Not enough working automatic IPs; old subscription retained')
+                regional = [ep for ep in regional_candidates() if ep[0] not in fixed_ips]
+                print('[cfsub] Testing regional endpoints:', len(regional), flush=True)
+                first = shortlist(regional, args.keep_top, domain, path)
+                used = {host for host, _ in first}
+                official = [(ip,443) for ip in candidates if ip not in used]
+                second = shortlist(official, args.keep_top, domain, path)
+                print('[cfsub] Download comparison:', len(first), '+', len(second), flush=True)
+                measured = sorted(((download_speed(ep), ep) for ep in first + second), reverse=True)
+                auto = [ep for speed, ep in measured if speed > 0][:args.keep_top]
+                if len(auto) < args.keep_top:
+                    raise ValueError('Too few successful download tests; previous subscription retained')
             nodes=current if args.rules_only else build_nodes(current,live,fixed,auto)
             names=[n['name'] for n in nodes if n['name'].startswith(('DE-FIX','DE-CF'))]
             template=copy.deepcopy(original_template) if args.rules_only else replace_group_nodes(original_template,names)
@@ -263,7 +334,7 @@ if __name__=='__main__':
     parser.add_argument('--fixed-file',help='Use a local fixed IP list instead of GitHub')
     parser.add_argument('--dry-run',action='store_true',help='Test and validate without changing the subscription')
     parser.add_argument('--candidates',type=int,default=80)
-    parser.add_argument('--keep-top',type=int,default=12)
+    parser.add_argument('--keep-top',type=int,default=5)
     args=parser.parse_args()
     try:
         if not 1<=args.keep_top<=24 or not args.keep_top<=args.candidates<=160:raise ValueError('Use 1..24 selected IPs and up to 160 candidates')
